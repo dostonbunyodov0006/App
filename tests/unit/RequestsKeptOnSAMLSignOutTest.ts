@@ -5,11 +5,17 @@ import useRequestsKeptOnSAMLSignOut from '@hooks/useRequestsKeptOnSAMLSignOut';
 import * as PersistedRequests from '@libs/actions/PersistedRequests';
 import sendOrDeleteRequestsKeptOnSAMLSignOut from '@libs/actions/sendOrDeleteRequestsKeptOnSAMLSignOut';
 import redirectToSignIn from '@libs/actions/SignInRedirect';
+import getAdaptedStateFromPath from '@libs/Navigation/helpers/getAdaptedStateFromPath';
+import navigationRef from '@libs/Navigation/navigationRef';
 import {flush} from '@libs/Network/SequentialQueue';
 
 import CONST from '@src/CONST';
+import NAVIGATORS from '@src/NAVIGATORS';
 import ONYXKEYS from '@src/ONYXKEYS';
+import SCREENS from '@src/SCREENS';
 import type {AnyRequest} from '@src/types/onyx';
+
+import type {NavigationState} from '@react-navigation/native';
 
 import Onyx from 'react-native-onyx';
 
@@ -30,7 +36,32 @@ const queuedComment: AnyRequest = {command: 'AddComment', data: {reportID: '123'
 
 beforeAll(() => Onyx.init({keys: ONYXKEYS}));
 
+const FILTERED_REPORTS_PATH = '/search?q=type%3Aexpense%20status%3Aoutstanding';
+
+/** Puts the filtered Reports page on screen, opened from a link so it was never saved, with Test Tools on top if asked */
+function mockReportsPageOnScreen(withTestToolsOnTop: boolean) {
+    // The sign-out only reads routes, names, params and the index, so a rehydrated state stands in for a mounted one.
+    // eslint-disable-next-line @typescript-eslint/no-unsafe-type-assertion
+    const pageState = getAdaptedStateFromPath(FILTERED_REPORTS_PATH) as unknown as NavigationState;
+    const testToolsRoute = {
+        key: 'test-tools',
+        name: NAVIGATORS.TEST_TOOLS_MODAL_NAVIGATOR,
+        state: {
+            key: 'test-tools-stack',
+            index: 0,
+            routeNames: [SCREENS.TEST_TOOLS_MODAL.ROOT],
+            routes: [{key: 'test-tools-root', name: SCREENS.TEST_TOOLS_MODAL.ROOT}],
+            stale: false,
+            type: 'stack',
+        },
+    };
+    const routes = withTestToolsOnTop ? [...pageState.routes, testToolsRoute] : pageState.routes;
+    jest.spyOn(navigationRef, 'isReady').mockReturnValue(true);
+    jest.spyOn(navigationRef, 'getRootState').mockReturnValue({...pageState, routes, index: routes.length - 1});
+}
+
 beforeEach(async () => {
+    jest.restoreAllMocks();
     jest.clearAllMocks();
     PersistedRequests.clear();
     await Onyx.clear();
@@ -126,6 +157,66 @@ describe('requests kept on a SAML sign-out', () => {
 
         // Then only the comment is kept, since a file can't be stored on web
         expect(await getOnyxValue(ONYXKEYS.REQUESTS_KEPT_ON_SAML_SIGN_OUT)).toEqual({accountID: ACCOUNT_ID, requests: [queuedComment]});
+    });
+
+    it('does not keep OpenApp or ReconnectApp, since the sign in loads fresh data', async () => {
+        // Given the request Invalidate sent being retried, with a comment waiting behind it
+        const reconnectApp: AnyRequest = {command: 'ReconnectApp', data: {policyIDList: ['1']}, requestIndex: 4};
+        const openApp: AnyRequest = {command: 'OpenApp', data: {policyIDList: ['1']}, requestIndex: 5};
+        PersistedRequests.save(reconnectApp);
+        PersistedRequests.save(openApp);
+        PersistedRequests.save(queuedComment);
+        PersistedRequests.processNextRequest();
+        await waitForBatchedUpdates();
+
+        // When SAML signs the person out
+        await redirectToSignIn(CONST.SIGN_OUT_REASON.SAML_REQUIRED, undefined, true);
+        await waitForBatchedUpdates();
+
+        // Then only the comment is kept, so the sign in isn't followed by a stale copy of the data it just loaded
+        expect(await getOnyxValue(ONYXKEYS.REQUESTS_KEPT_ON_SAML_SIGN_OUT)).toEqual({accountID: ACCOUNT_ID, requests: [queuedComment]});
+    });
+
+    it.each([
+        ['opened from a link', false],
+        ['under Test Tools', true],
+    ])('comes back to the filtered Reports page %s, not the page saved before it', async (_, withTestToolsOnTop) => {
+        // Given an older saved page, and the filtered Reports page on screen that was never saved
+        await Onyx.set(ONYXKEYS.LAST_VISITED_PATH, '/home');
+        await waitForBatchedUpdates();
+        mockReportsPageOnScreen(withTestToolsOnTop);
+
+        // When SAML signs the person out
+        await redirectToSignIn(CONST.SIGN_OUT_REASON.SAML_REQUIRED, undefined, true);
+        await waitForBatchedUpdates();
+
+        // Then the filtered Reports page is the one the sign in returns to
+        expect(await getOnyxValue(ONYXKEYS.LAST_VISITED_PATH)).toBe(FILTERED_REPORTS_PATH);
+    });
+
+    it('keeps the saved page when navigation is not ready yet', async () => {
+        // Given a saved page and no mounted navigation
+        await Onyx.set(ONYXKEYS.LAST_VISITED_PATH, FILTERED_REPORTS_PATH);
+        await waitForBatchedUpdates();
+
+        // When SAML signs the person out
+        await redirectToSignIn(CONST.SIGN_OUT_REASON.SAML_REQUIRED, undefined, true);
+        await waitForBatchedUpdates();
+
+        // Then the saved page is still the one to come back to
+        expect(await getOnyxValue(ONYXKEYS.LAST_VISITED_PATH)).toBe(FILTERED_REPORTS_PATH);
+    });
+
+    it('does not keep the page when the person signs out themselves', async () => {
+        // Given the filtered Reports page on screen
+        mockReportsPageOnScreen(false);
+
+        // When the person signs out themselves
+        await redirectToSignIn(CONST.SIGN_OUT_REASON.USER_SIGN_OUT);
+        await waitForBatchedUpdates();
+
+        // Then no page is kept for the next sign in
+        expect(await getOnyxValue(ONYXKEYS.LAST_VISITED_PATH)).toBeUndefined();
     });
 
     it('keeps nothing when the person signs out themselves', async () => {

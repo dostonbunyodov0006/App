@@ -38,6 +38,17 @@ describe('getStateToResetAfterLogout', () => {
         expect(result).toEqual({index: 0, routes: [{name: NAVIGATORS.TAB_NAVIGATOR}]});
     });
 
+    it('resets to TAB_NAVIGATOR when a session ends with Test Tools open, so SignInPage mounts', () => {
+        // Given Test Tools open over the page the user was on
+        const state = buildRootState([{name: NAVIGATORS.TAB_NAVIGATOR}, {name: NAVIGATORS.TEST_TOOLS_MODAL_NAVIGATOR}]);
+
+        // When navigation resets after logout
+        const result = getStateToResetAfterLogout(state);
+
+        // Then only the public tab navigator is left, so the sign in page (and SAML) can start
+        expect(result).toEqual({index: 0, routes: [{name: NAVIGATORS.TAB_NAVIGATOR}]});
+    });
+
     it('resets to TAB_NAVIGATOR when a consumed security-link is the only route (fresh session, no host mounted)', () => {
         const result = getStateToResetAfterLogout(buildRootState([{name: SCREENS.VALIDATE_LOGIN, params: {accountID: '1'}}]));
 

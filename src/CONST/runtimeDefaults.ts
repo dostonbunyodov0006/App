@@ -104,6 +104,8 @@ const CONST_RUNTIME_DEFAULTS: ConstRuntime = {
         'Multifactor_Authentication_Prompt',
         'Multifactor_Authentication_Revoke',
         'Multifactor_Authentication_Authorize_Transaction',
+        'TestToolsModal_Root',
+        'TestToolsModal_Server',
     ],
 };
 

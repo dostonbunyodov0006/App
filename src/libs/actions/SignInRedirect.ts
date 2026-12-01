@@ -1,8 +1,11 @@
+import {WRITE_COMMANDS} from '@libs/API/types';
 import canPersistRequest from '@libs/canPersistRequest';
 import {getMicroSecondOnyxErrorWithMessage} from '@libs/ErrorUtils';
 import {clearExperienceCookie} from '@libs/ExperienceCookie';
 import Log from '@libs/Log';
+import getPathToRestoreAfterReauthentication from '@libs/Navigation/helpers/getPathToRestoreAfterReauthentication';
 import {clearSessionStorage} from '@libs/Navigation/helpers/lastVisitedTabPathUtils';
+import navigationRef from '@libs/Navigation/navigationRef';
 import {getIsOffline} from '@libs/NetworkState';
 import clearPrefetchOnAppStart from '@libs/Prefetch/clearPrefetchOnAppStart';
 import {logReceiptQueueSnapshot} from '@libs/telemetry/ReceiptObservability';
@@ -86,12 +89,26 @@ const KEYS_TO_PRESERVE_ON_SIGN_OUT: OnyxKey[] = [
     ONYXKEYS.APP_REVIEW_LAST_PROMPT,
 ];
 
+// They only load data and carry no changes, and the sign-in sends its own OpenApp, so sending them again after it only repeats a stale load.
+const COMMANDS_NOT_KEPT_ON_SAML_SIGN_OUT = new Set<string>([WRITE_COMMANDS.OPEN_APP, WRITE_COMMANDS.RECONNECT_APP]);
+
+/** The page on screen, read from navigation because a page opened from a link, or kept under Test Tools, isn't saved yet. */
+function getCurrentPathToRestore(): string | undefined {
+    try {
+        return navigationRef.isReady() ? getPathToRestoreAfterReauthentication(navigationRef.getRootState()) : undefined;
+    } catch (error) {
+        Log.warn('[SignInRedirect] Unable to read the page to return to after SAML sign in', {error});
+        return undefined;
+    }
+}
+
 function clearStorageAndRedirect(signOutReason: SignOutReason, errorMessage?: string, isSAMLReauthentication?: boolean): Promise<void> {
     Log.info('[SignInRedirect] Clearing storage and redirecting to sign in', false, {signOutReason});
     logReceiptQueueSnapshot('signOut', signOutReason);
 
     const keysToPreserve: OnyxKey[] = [...KEYS_TO_PRESERVE_ON_SIGN_OUT];
     let requestsKeptOnSAMLSignOut: RequestsKeptOnSAMLSignOut | undefined;
+    let pathToRestore: string | undefined;
 
     // After signing out, set ourselves as offline if we were offline before logging out and we are not forcing it.
     // If we are forcing offline, ignore it while signed out, otherwise it would require a refresh because there's no way to toggle the switch to go back online while signed out.
@@ -125,13 +142,14 @@ function clearStorageAndRedirect(signOutReason: SignOutReason, errorMessage?: st
         // A forced re-auth is involuntary, so an in-progress trip and the current page survive it.
         keysToPreserve.push(ONYXKEYS.GPS_DRAFT_DETAILS);
         keysToPreserve.push(ONYXKEYS.LAST_VISITED_PATH);
+        pathToRestore = getCurrentPathToRestore();
 
         // Every tab empties the request queue on sign-out, so unsent requests are set aside under the account that owns them.
         // A tab signed out after another one has no session left, so it only keeps what the first tab set aside.
         keysToPreserve.push(ONYXKEYS.REQUESTS_KEPT_ON_SAML_SIGN_OUT);
         keysToPreserve.push(ONYXKEYS.COLLECTION.REPORT_DRAFT_COMMENT);
         // A request holding a file can't be stored on web, and it would fail the whole write
-        const requests = getAllPersistedRequestsIncludingOngoing().filter(canPersistRequest);
+        const requests = getAllPersistedRequestsIncludingOngoing().filter((request) => canPersistRequest(request) && !COMMANDS_NOT_KEPT_ON_SAML_SIGN_OUT.has(request.command));
         if (currentSessionAccountID) {
             requestsKeptOnSAMLSignOut = {accountID: currentSessionAccountID, requests};
         }
@@ -139,42 +157,45 @@ function clearStorageAndRedirect(signOutReason: SignOutReason, errorMessage?: st
 
     const clearStartedAt = Date.now();
     const emailAtClearStart = currentSessionEmail;
-    return Onyx.clear(keysToPreserve).then(async () => {
-        // Set aside only once the session is gone, otherwise this tab sends them again into the queue the clear empties
-        if (requestsKeptOnSAMLSignOut) {
-            await Onyx.set(ONYXKEYS.REQUESTS_KEPT_ON_SAML_SIGN_OUT, requestsKeptOnSAMLSignOut);
-        }
+    const savePathToRestore = pathToRestore ? Onyx.set(ONYXKEYS.LAST_VISITED_PATH, pathToRestore) : Promise.resolve();
+    return savePathToRestore
+        .then(() => Onyx.clear(keysToPreserve))
+        .then(async () => {
+            // Set aside only once the session is gone, otherwise this tab sends them again into the queue the clear empties
+            if (requestsKeptOnSAMLSignOut) {
+                await Onyx.set(ONYXKEYS.REQUESTS_KEPT_ON_SAML_SIGN_OUT, requestsKeptOnSAMLSignOut);
+            }
 
-        if (lastAuthTokenWrittenAt > clearStartedAt) {
-            Log.hmmm('[SignInRedirect] Sign-out clear finished after a new sign-in started', {
-                signOutReason,
-                clearDurationMs: Date.now() - clearStartedAt,
-                newSessionMs: Date.now() - lastAuthTokenWrittenAt,
-                isNewSessionWiped: !currentSessionAuthToken,
-                emailAtClearStart,
-                newSessionEmail: lastAuthTokenWrittenEmail,
-            });
-        }
+            if (lastAuthTokenWrittenAt > clearStartedAt) {
+                Log.hmmm('[SignInRedirect] Sign-out clear finished after a new sign-in started', {
+                    signOutReason,
+                    clearDurationMs: Date.now() - clearStartedAt,
+                    newSessionMs: Date.now() - lastAuthTokenWrittenAt,
+                    isNewSessionWiped: !currentSessionAuthToken,
+                    emailAtClearStart,
+                    newSessionEmail: lastAuthTokenWrittenEmail,
+                });
+            }
 
-        // Requests may be processed while sign-out is in progress. Clear again after credentials have been removed so none of those requests remain queued for the next startup.
-        await clearPrefetchOnAppStart();
+            // Requests may be processed while sign-out is in progress. Clear again after credentials have been removed so none of those requests remain queued for the next startup.
+            await clearPrefetchOnAppStart();
 
-        signOutFromOldDotAndRestartSignIn();
+            signOutFromOldDotAndRestartSignIn();
 
-        // When logging out from imported state, reset shouldForceOffline to false and clear the imported state flag
-        // so the user can log back in
-        if (currentIsUsingImportedState) {
-            Onyx.merge(ONYXKEYS.NETWORK, {shouldForceOffline: false});
-            Onyx.merge(ONYXKEYS.IS_USING_IMPORTED_STATE, false);
-        }
+            // When logging out from imported state, reset shouldForceOffline to false and clear the imported state flag
+            // so the user can log back in
+            if (currentIsUsingImportedState) {
+                Onyx.merge(ONYXKEYS.NETWORK, {shouldForceOffline: false});
+                Onyx.merge(ONYXKEYS.IS_USING_IMPORTED_STATE, false);
+            }
 
-        if (!errorMessage) {
-            return;
-        }
+            if (!errorMessage) {
+                return;
+            }
 
-        // `Onyx.clear` reinitializes the Onyx instance with initial values so use `Onyx.merge` instead of `Onyx.set`
-        Onyx.merge(ONYXKEYS.SESSION, {errors: getMicroSecondOnyxErrorWithMessage(errorMessage)});
-    });
+            // `Onyx.clear` reinitializes the Onyx instance with initial values so use `Onyx.merge` instead of `Onyx.set`
+            Onyx.merge(ONYXKEYS.SESSION, {errors: getMicroSecondOnyxErrorWithMessage(errorMessage)});
+        });
 }
 
 /**

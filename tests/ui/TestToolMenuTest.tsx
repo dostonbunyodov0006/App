@@ -133,6 +133,11 @@ jest.mock('@userActions/Network', () => ({
     setShouldSimulatePoorConnection: jest.fn(),
 }));
 
+const mockReconnect = jest.fn();
+jest.mock('@userActions/Reconnect', () => ({
+    reconnect: () => mockReconnect(),
+}));
+
 jest.mock('@userActions/Session', () => ({
     expireSessionWithDelay: jest.fn(),
     invalidateAuthToken: jest.fn(),
@@ -205,6 +210,36 @@ function setBiometricStatus(overrides: Partial<typeof mockBiometricStatus>) {
         ...overrides,
     };
 }
+
+describe('TestToolMenu authentication', () => {
+    afterEach(() => {
+        jest.clearAllMocks();
+    });
+
+    it('sends a request right after Invalidate, so reauthentication starts on that press', () => {
+        // Given the Test Tools menu
+        render(<TestToolMenu serverPageRoute={ROUTES.SETTINGS_TROUBLESHOOT_SERVER} />);
+
+        // When Invalidate is pressed
+        fireEvent.press(screen.getByText('initialSettingsPage.troubleshoot.invalidate'));
+
+        // Then the token is invalidated and a request goes out to get the 407 right away
+        expect(jest.requireMock<{invalidateAuthToken: jest.Mock}>('@userActions/Session').invalidateAuthToken).toHaveBeenCalledTimes(1);
+        expect(mockReconnect).toHaveBeenCalledTimes(1);
+    });
+
+    it('does not send an extra request for Destroy, which already sends its own', () => {
+        // Given the Test Tools menu
+        render(<TestToolMenu serverPageRoute={ROUTES.SETTINGS_TROUBLESHOOT_SERVER} />);
+
+        // When Destroy is pressed
+        fireEvent.press(screen.getByText('initialSettingsPage.troubleshoot.destroy'));
+
+        // Then only the Destroy action runs
+        expect(jest.requireMock<{invalidateCredentials: jest.Mock}>('@userActions/Session').invalidateCredentials).toHaveBeenCalledTimes(1);
+        expect(mockReconnect).not.toHaveBeenCalled();
+    });
+});
 
 describe('TestToolMenu biometrics', () => {
     afterEach(() => {

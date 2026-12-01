@@ -81,6 +81,7 @@ const CONST_RUNTIME: ConstRuntime = {
         SCREENS.WORKSPACE.DYNAMIC_CATEGORIES_BULK_VISIBLE_TO,
         SCREENS.PRE_MOUNT_BUFFER,
         ...Object.values(SCREENS.MULTIFACTOR_AUTHENTICATION),
+        ...Object.values(SCREENS.TEST_TOOLS_MODAL),
     ],
 };
 
